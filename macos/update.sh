@@ -28,7 +28,7 @@ curl -fsSL --connect-timeout 10 -m 600 -A ff6hd-updater -o "$T/g.zip" "$URL" || 
 mkdir -p "$DATA/game" "$T/x"; ditto -xk "$T/g.zip" "$T/x" || fail "the archive could not be opened."
 EXE="$(find "$T/x" -name ff6hd.exe -type f | head -1)"; [ -n "$EXE" ] || fail "the archive has no ff6hd.exe."
 STAGE="$DATA/game/.staging-$$"; rm -rf "$STAGE"
-cp -R "$(dirname "$EXE")" "$STAGE" && cp "$R"/driver/win/*.dll "$STAGE/" || { rm -rf "$STAGE"; fail "the files could not be copied."; }
+cp -R "$(dirname "$EXE")" "$STAGE" && cp -p "$R"/driver/win/*.dll "$STAGE/" || { rm -rf "$STAGE"; fail "the files could not be copied."; }
 for d in "$DATA"/prefix/drive_c/users/*/AppData/Roaming/ff6-hd2d; do
   for k in saves states; do [ -d "$d/$k" ] || continue
     B="$DATA/backups/$(date +%Y%m%d-%H%M%S)-before-$NEW"; mkdir -p "$B" && cp -R "$d/$k" "$B/" || { rm -rf "$STAGE"; fail "your saves could not be backed up."; }

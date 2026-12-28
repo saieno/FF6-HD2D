@@ -1,0 +1,409 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1244,9 +1244,7 @@
+   add_project_link_arguments('-Wl,--gdb-index', language : ['c', 'cpp'])
+ endif
+ 
+-with_shader_cache = get_option('shader-cache') \
+-  .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \
+-  .allowed()
++with_shader_cache = get_option('shader-cache').allowed()
+ 
+ if with_shader_cache
+   pre_args += '-DENABLE_SHADER_CACHE'
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -24,19 +24,24 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #include <ctype.h>
+-#include <ftw.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <sys/file.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+-#include <sys/mman.h>
+ #include <fcntl.h>
+ #include <errno.h>
+-#include <dirent.h>
+ #include <inttypes.h>
+ 
++#include "util/detect_os.h"
++
++#if !DETECT_OS_WINDOWS
++#include <dirent.h>
++#include <ftw.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#endif
++
+ #include "util/compress.h"
+ #include "util/crc32.h"
+ #include "util/u_debug.h"
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -82,7 +82,10 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #if DETECT_OS_WINDOWS
+-/* TODO: implement disk cache support on windows */
++#include <stdio.h>
++
++#include "util/blob.h"
++#include "util/ralloc.h"
+ 
+ #else
+ 
+@@ -623,6 +626,8 @@
+    if (ret == 0 && sb.st_blocks)
+       p_atomic_add(&cache->size->value, - (uint64_t)sb.st_blocks * 512);
+ }
++
++#endif /* !DETECT_OS_WINDOWS */
+ 
+ static void *
+ parse_and_validate_cache_item(struct disk_cache *cache, void *cache_item,
+@@ -706,6 +711,7 @@
+    return NULL;
+ }
+ 
++#if !DETECT_OS_WINDOWS
+ void *
+ disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)
+ {
+@@ -748,6 +754,8 @@
+    return NULL;
+ }
+ 
++#endif /* !DETECT_OS_WINDOWS */
++
+ /* Return a filename within the cache's directory corresponding to 'key'.
+  *
+  * Returns NULL if out of memory.
+@@ -845,6 +853,7 @@
+    return false;
+ }
+ 
++#if !DETECT_OS_WINDOWS
+ void
+ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+                               char *filename)
+@@ -1372,6 +1381,282 @@
+ finish:
+    ralloc_free(ctx);
+ }
++#endif /* !DETECT_OS_WINDOWS */
++
++#if DETECT_OS_WINDOWS
++/* Multi-file cache backend for Windows. The size and key index live in process
++ * memory: the size is recomputed when the cache is opened, and files are
++ * written under a unique name and then renamed, so processes can share a cache.
++ */
++static bool
++win_dir_exists(const char *path)
++{
++   DWORD attr = GetFileAttributesA(path);
++   return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++static bool
++win_make_dir(const char *path)
++{
++   return CreateDirectoryA(path, NULL) || win_dir_exists(path);
++}
++
++static uint64_t
++win_file_size(const WIN32_FIND_DATAA *fd)
++{
++   return ((uint64_t)fd->nFileSizeHigh << 32) | fd->nFileSizeLow;
++}
++
++/* Total size of the cache. Optionally returns the least recently used item. */
++static uint64_t
++win_scan_cache(struct disk_cache *cache, char **oldest)
++{
++   uint64_t total = 0;
++   FILETIME oldest_time = {0};
++
++   for (unsigned i = 0; i < 256; i++) {
++      char *pattern;
++      if (asprintf(&pattern, "%s/%02x/*", cache->path, i) == -1)
++         break;
++      WIN32_FIND_DATAA fd;
++      HANDLE h = FindFirstFileA(pattern, &fd);
++      free(pattern);
++      if (h == INVALID_HANDLE_VALUE)
++         continue;
++      do {
++         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++            continue;
++         total += win_file_size(&fd);
++         if (oldest && !strstr(fd.cFileName, ".tmp") &&
++             (!*oldest || CompareFileTime(&fd.ftLastWriteTime, &oldest_time) < 0)) {
++            char *name;
++            if (asprintf(&name, "%s/%02x/%s", cache->path, i, fd.cFileName) != -1) {
++               free(*oldest);
++               *oldest = name;
++               oldest_time = fd.ftLastWriteTime;
++            }
++         }
++      } while (FindNextFileA(h, &fd));
++      FindClose(h);
++   }
++   return total;
++}
++
++bool
++disk_cache_evict_lru_item(struct disk_cache *cache)
++{
++   char *oldest = NULL;
++   win_scan_cache(cache, &oldest);
++   if (!oldest)
++      return false;
++   disk_cache_evict_item(cache, oldest);
++   return true;
++}
++
++bool
++disk_cache_size_is_valid(struct disk_cache *cache)
++{
++   return false;
++}
++
++void
++disk_cache_recompute_size(struct disk_cache *cache)
++{
++   p_atomic_set(&cache->size->value, win_scan_cache(cache, NULL));
++}
++
++void
++disk_cache_evict_item(struct disk_cache *cache, char *filename)
++{
++   WIN32_FILE_ATTRIBUTE_DATA attr;
++   if (GetFileAttributesExA(filename, GetFileExInfoStandard, &attr) &&
++       DeleteFileA(filename)) {
++      uint64_t size = ((uint64_t)attr.nFileSizeHigh << 32) | attr.nFileSizeLow;
++      p_atomic_add(&cache->size->value, -size);
++   }
++   free(filename);
++}
++
++void *
++disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)
++{
++   void *result = NULL;
++   uint8_t *data = NULL;
++   HANDLE file = CreateFileA(filename, GENERIC_READ | FILE_WRITE_ATTRIBUTES,
++                             FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
++                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++   free(filename);
++   if (file == INVALID_HANDLE_VALUE)
++      return NULL;
++
++   LARGE_INTEGER length;
++   DWORD got;
++   if (!GetFileSizeEx(file, &length) || length.QuadPart <= 0 ||
++       length.QuadPart > INT32_MAX)
++      goto done;
++   data = malloc(length.QuadPart);
++   if (!data || !ReadFile(file, data, length.QuadPart, &got, NULL) ||
++       got != length.QuadPart)
++      goto done;
++   result = parse_and_validate_cache_item(cache, data, got, size);
++
++   /* The write time doubles as the last-used time for eviction. */
++   FILETIME now;
++   GetSystemTimeAsFileTime(&now);
++   SetFileTime(file, NULL, NULL, &now);
++
++done:
++   free(data);
++   CloseHandle(file);
++   return result;
++}
++
++void
++disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job, char *filename)
++{
++   if (GetFileAttributesA(filename) != INVALID_FILE_ATTRIBUTES)
++      return;
++
++   char *tmp = NULL;
++   struct blob blob;
++   blob_init(&blob);
++   if (!create_cache_item_header_and_blob(dc_job, &blob) || blob.out_of_memory)
++      goto done;
++
++   if (asprintf(&tmp, "%s.%lx-%lx.tmp", filename, GetCurrentProcessId(),
++                GetCurrentThreadId()) == -1) {
++      tmp = NULL;
++      goto done;
++   }
++
++   char *slash = strrchr(filename, '/');
++   if (!slash)
++      goto done;
++   *slash = '\0';
++   bool dir_ok = win_make_dir(filename);
++   *slash = '/';
++   if (!dir_ok)
++      goto done;
++
++   HANDLE file = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
++                             FILE_ATTRIBUTE_NORMAL, NULL);
++   if (file == INVALID_HANDLE_VALUE)
++      goto done;
++   DWORD written = 0;
++   bool ok = WriteFile(file, blob.data, blob.size, &written, NULL) &&
++             written == blob.size;
++   ok = CloseHandle(file) && ok;
++
++   /* Fails if another process stored the same item first, which is fine. */
++   if (ok && MoveFileExA(tmp, filename, 0))
++      p_atomic_add(&dc_job->cache->size->value, blob.size);
++   else
++      DeleteFileA(tmp);
++
++done:
++   free(tmp);
++   blob_finish(&blob);
++}
++
++const char *
++disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
++                              const char *driver_id,
++                              const char *cache_dir_name_custom,
++                              enum disk_cache_type cache_type, bool mkdir)
++{
++   /* Only the multi-file cache is implemented on Windows. */
++   if (cache_type != DISK_CACHE_MULTI_FILE)
++      return NULL;
++
++   const char *base = os_get_option("MESA_SHADER_CACHE_DIR");
++   if (!base)
++      base = os_get_option("LOCALAPPDATA");
++   if (!base || (mkdir && !win_make_dir(base)))
++      return NULL;
++
++   char *path = ralloc_asprintf(mem_ctx, "%s/%s", base,
++                                cache_dir_name_custom ? cache_dir_name_custom
++                                                      : "mesa_shader_cache");
++   if (!path || !(mkdir ? win_make_dir(path) : win_dir_exists(path)))
++      return NULL;
++   return path;
++}
++
++bool
++disk_cache_enabled(void)
++{
++#ifdef SHADER_CACHE_DISABLE_BY_DEFAULT
++   bool disable_by_default = true;
++#else
++   bool disable_by_default = false;
+ #endif
++   return !debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", disable_by_default) &&
++          !debug_get_bool_option("MESA_GLSL_DISABLE_IO_OPT", false);
++}
+ 
++bool
++disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
++{
++   cache->index_mmap = calloc(1, sizeof(*cache->size) +
++                                 CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE);
++   if (!cache->index_mmap)
++      return false;
++   cache->size = (p_atomic_uint64_t *)cache->index_mmap;
++   cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++   return true;
++}
++
++void
++disk_cache_destroy_mmap(struct disk_cache *cache)
++{
++   free(cache->index_mmap);
++}
++
++void
++disk_cache_touch_cache_user_marker(char *path)
++{
++}
++
++void
++disk_cache_delete_old_cache(void)
++{
++}
++
++void *
++disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   return NULL;
++}
++
++bool
++disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++bool
++disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void *
++disk_cache_db_load_item(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   return NULL;
++}
++
++bool
++disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++bool
++disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++#endif /* DETECT_OS_WINDOWS */
++
+ #endif /* ENABLE_SHADER_CACHE */
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -27,12 +27,6 @@
+ #include "util/u_queue.h"
+ #include "util/disk_cache.h"
+ 
+-#if DETECT_OS_WINDOWS
+-
+-/* TODO: implement disk cache support on windows */
+-
+-#else
+-
+ #include "util/fossilize_db.h"
+ #include "util/mesa_cache_db.h"
+ #include "util/mesa_cache_db_multipart.h"
+@@ -197,6 +191,4 @@
+ }
+ #endif
+ 
+-#endif
+-
+ #endif /* DISK_CACHE_OS_H */
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -321,6 +321,9 @@
+    unsigned build_id_len = build_id_length(note);
+    assert(note && build_id_len <= BUILD_ID_EXPECTED_HASH_LENGTH);
+    _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);
++#elif DETECT_OS_WINDOWS
++   if (!disk_cache_get_function_identifier(disk_cache_init, &ctx))
++      return true;
+ #endif
+ 
+    /* Hash in the Vulkan pipeline cache UUID to identify the combination of
