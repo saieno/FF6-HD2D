@@ -10,3 +10,5 @@
 !/images/
 !/images/*.jpg
 !/images/FF6-HD-2D-trailer-1080p.mp4
+!/macos/
+!/macos/**
